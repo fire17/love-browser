@@ -1,0 +1,313 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+namespace browser.mac
+
+/// No session, persistent store, window, popup delegate or search fallback.
+/// Views in a batch share an ephemeral store. Use separate processes for isolation.
+struct Options {
+    urls: Vec<str> = []
+    jobs: u64 = 4
+    timeout: u64 = 30000
+    hold: u64 = 0
+    text: bool = false
+}
+
+fn options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--text" { o.text = true }
+        else if arg == "--jobs" || arg == "--timeout-ms" || arg == "--hold-ms" {
+            i += 1
+            if i >= args.len() { return .None }
+            let n = std.num.parse_u64(args[i]) ?? return .None
+            if arg == "--jobs" { o.jobs = n }
+            else if arg == "--timeout-ms" { o.timeout = n }
+            else { o.hold = n }
+        } else {
+            let .Some(url) = browser.address.web(arg) else { return .None }
+            if url == "about:blank" { return .None }
+            o.urls.push(url.clone())
+        }
+        i += 1
+    }
+    if o.urls.len() == 0 || o.jobs < 1 || o.jobs > 16 || o.timeout < 1 || o.timeout > 300000 || o.hold > 60000 { return .None }
+    .Some(move o)
+}
+
+test "headless only accepts bounded batches of explicit web addresses" {
+    assert options(["--headless", "--jobs", "2", "https://example.org", "http://localhost:8080", "--text"]) is .Some(o) && o.jobs == 2 && o.urls.len() == 2 && o.text
+    assert options(["--headless"]) is .None
+    for bad in ["file:///private/tmp", "about:blank", "a search", "--profile", "javascript:alert(1)"] { assert options(["--headless", bad.clone()]) is .None }
+    for n in ["0", "-1", "17", "NaN"] { assert options(["--headless", "--jobs", n.clone(), "https://example.org"]) is .None }
+}
+
+@derive(Copy)
+struct Slot {
+    index: u64
+    view: Obj
+    start: u64
+    commit: u64 = 0
+    http: u64 = 0
+    finished: bool = false
+    extracting: bool = false
+}
+
+@derive(std.Json)
+struct Content { title: str, text: str, truncated: bool }
+
+@derive(std.Json)
+struct Result {
+    index: u64
+    ok: bool
+    status: str
+    http: u64
+    elapsed_ms: u64
+    commit_ms: u64
+    @std.Json(omit_empty) content: Option<Content> = .None
+}
+
+struct Batch {
+    slots: Vec<Slot> = []
+    failed: u64 = 0
+    next: u64 = 0
+    completed: u64 = 0
+    app: Obj
+    mode: Obj
+    delegate: Obj
+    config: Obj
+}
+
+fn dispose(view: Obj) needs { Kit } {
+    Kit.web_navigation(view, .None)
+    Kit.web_stop(view)
+    Kit.release(view)
+}
+
+fn Batch.report(mut b: Batch, i: u64, status: str, move content: Option<Content>) needs { std.sys.Stdio, std.sys.Clock } {
+    let s = b.slots[i]
+    if s.finished { return }
+    let ok = status == "loaded"
+    if !ok { b.failed += 1 }
+    let row = Result { index: s.index, ok, http: s.http, status: status.clone(), elapsed_ms: (std.sys.Clock.now() - s.start) / 1000000,
+        commit_ms: s.commit, content }
+    std.sys.Stdio.write_out("${std.json.encode(row)}\n") catch { _ => b.failed += 1 }
+    b.slots[i].finished = true
+    b.completed += 1
+}
+
+/// Every page gets its own WKWebView. Keep at most jobs views, including held results.
+fn Batch.submit(mut b: Batch, o: Options) needs { Kit, std.sys.Clock, std.sys.Stdio } {
+    if o.hold == 0 {
+        for s in b.slots { if s.finished { dispose(s.view) } }
+        b.slots.retain { s => !s.finished }
+    }
+    for i in 0..o.jobs {
+        if b.next >= o.urls.len() { break }
+        if i < b.slots.len() && !b.slots[i].finished { continue }
+        let start = std.sys.Clock.now()
+        let view = Kit.web_init(Kit.alloc(Kit.web_class()), move objc.CgRect.new(0.0, 0.0, 1280.0, 800.0), b.config)
+        Kit.web_navigation(view, .Some(b.delegate))
+        let slot = Slot { index: b.next, view, start }
+        if i < b.slots.len() { dispose(b.slots[i].view); b.slots[i] = slot }
+        else { b.slots.push(slot) }
+        b.next += 1
+        if request(o.urls[slot.index]) is .Some(request) {
+            if Kit.web_load(view, request) is .Some(_) { continue }
+        }
+        b.report(i, "rejected", .None)
+    }
+}
+
+const EXTRACT: str = """
+(() => {
+  const t = document.body?.innerText || "";
+  const cut = (s, n) => s.slice(0, s.charCodeAt(n-1) >= 0xd800 && s.charCodeAt(n-1) <= 0xdbff ? n-1 : n);
+  return JSON.stringify({ title: cut(document.title, 1024), text: cut(t, 65536), truncated: t.length > 65536 });
+})()
+"""
+
+/// There is no WKUIDelegate in this process. The retained string channel used for
+/// popups in a window carries response metadata and extraction results.
+fn extract(view: Obj, index: u64) needs { Kit, objc.BlockRuntime } {
+    // A late extraction must not land in a new slot that reused a view address.
+    let page = Address { at: index.to_i64() }
+    let answer = Kit.eval_block() { value, _ =>
+        if value is .Some(v) && Kit.is_kind(v, Kit.string_class()) {
+            post(.OpenBehind { page, url: Kit.retain(v) })
+        } else { post(.OpenBehind { page, url: string("") }) }
+    }
+    with_string(EXTRACT) { s => Kit.web_eval(view, s, answer) }
+    objc.block_release(move answer)
+}
+
+fn Batch.find(b: Batch, page: Address) -> Option<u64> {
+    for i in 0..b.slots.len() {
+        let s = b.slots[i]
+        if !s.finished && s.view.address() == page { return .Some(i) }
+    }
+    .None
+}
+
+fn Batch.receive(mut b: Batch, n: Note, text: bool) needs { Kit, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio } {
+    match n {
+        .Phase { page, stage } => if b.find(page) is .Some(i) {
+            let s = b.slots[i]
+            if stage == 2 { b.slots[i].commit = (std.sys.Clock.now() - s.start) / 1000000 }
+            if stage == 3 && !s.extracting {
+                if s.http >= 400 { b.report(i, "http_error", .None) }
+                else if text { b.slots[i].extracting = true; extract(s.view, s.index) }
+                else { b.report(i, "loaded", .None) }
+            }
+        }
+        .Open { page, url } => {
+            let data = browser.mac.text(.Some(url))
+            Kit.release(url)
+            if b.find(page) is .Some(i) {
+                if data == "blocked" { b.report(i, "blocked", .None); return }
+                if data.starts_with("status=") {
+                    let code = std.num.parse_u64(data[7..].clone()) ?? 0
+                    b.slots[i].http = code
+                    if code == 204 || code == 205 { b.report(i, "loaded", .None) }
+                }
+            }
+        }
+        .OpenBehind { page, url } => {
+            let data = browser.mac.text(.Some(url))
+            Kit.release(url)
+            for i in 0..b.slots.len() {
+                let s = b.slots[i]
+                if s.finished || !s.extracting || s.index != page.at.to_u64() { continue }
+                if (try std.json.decode<Content>(data)) is .Ok(item) { b.report(i, "loaded", .Some(item)) }
+                else { b.report(i, "extraction_failed", .None) }
+            }
+        }
+        .Failed { error, page } => {
+            Kit.release(error)
+            if b.find(page) is .Some(i) { b.report(i, "navigation_failed", .None) }
+        }
+        .Crashed(page) => if b.find(page) is .Some(i) { b.report(i, "crashed", .None) }
+        .Peek { url, .. } => Kit.release(url)
+        _ => {}
+    }
+}
+
+/// Wait for WebKit or the nearest deadline instead of polling for readiness.
+fn Batch.listen(mut b: Batch, until: u64, text: bool) needs { Kit, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio } {
+    let t = std.sys.Clock.now()
+    let delay = if t < until { (until - t).to_f64() / 1.0e9 } else { 0.0 }
+    let date = Kit.date_in(Kit.date_class(), delay)
+    if Kit.app_next(b.app, std.u64.MAX, date, b.mode, true) is .Some(e) {
+        if note(e) is .Some(n) { b.receive(n, text) }
+        else { Kit.app_send(b.app, e) }
+    }
+}
+
+fn Batch.tick(mut b: Batch, o: Options) needs { Kit, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio } {
+    let pool = Kit.pool_push()
+    defer Kit.pool_pop(pool)
+    b.submit(o)
+    let until = std.u64.MAX
+    for i in 0..b.slots.len() {
+        let slot = b.slots[i]
+        if slot.finished { continue }
+        let deadline = slot.start + o.timeout * 1000000
+        if std.sys.Clock.now() >= deadline {
+            Kit.web_stop(slot.view)
+            b.report(i, "timeout", .None)
+        } else { until = std.num.min(until, deadline) }
+    }
+    if b.next < o.urls.len() && b.next - b.completed < o.jobs { return }
+    if until != std.u64.MAX { b.listen(until, o.text) }
+}
+
+pub fn batch(args: Vec<str>) -> u8 needs { HTTP, Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio } {
+    let .Some(o) = options(args) else {
+        std.sys.Stdio.eprintln("Usage: LoveBrowser --headless [--jobs 1..16] [--timeout-ms 1..300000] [--hold-ms 0..60000] [--text] HTTP(S)-URL...")
+        return 2
+    }
+    let pool = Kit.pool_push()
+    defer Kit.pool_pop(pool)
+    let app = Kit.app(Kit.app_class())
+    let _ = Kit.app_policy(app, 2)
+    if Kit.app_policy_now(app) != 2 { std.sys.Stdio.eprintln("Cannot hide this app"); return 2 }
+    let .Some(delegate) = batch_delegate() else { return 2 }
+    defer Kit.release(delegate)
+    Kit.app_launch(app)
+    let mode = string("kCFRunLoopDefaultMode")
+    defer Kit.release(mode)
+    let config = Kit.new(Kit.configuration_class())
+    defer Kit.release(config)
+    Kit.configuration_store(config, Kit.store_memory(Kit.store_class()))
+    Kit.configuration_media(config, std.u64.MAX)
+    let prefs = Kit.configuration_preferences(config)
+    Kit.preferences_windows(prefs, false)
+    Kit.preferences_inactive(prefs, 1)
+    let b = Batch { app, mode, delegate, config }
+    while b.completed < o.urls.len() { b.tick(o) }
+    let end = std.sys.Clock.now() + o.hold * 1000000
+    while std.sys.Clock.now() < end {
+        let part = Kit.pool_push()
+        b.listen(end, false)
+        Kit.pool_pop(part)
+    }
+    for s in b.slots { dispose(s.view) }
+    if b.failed > 0 { 1 } else { 0 }
+}
+
+/// Restrict the headless navigation delegate to page loads. In particular, a
+/// server's Content-Disposition cannot start a download or open a save panel.
+pub extern service HTTP {
+    @objc_class("NSHTTPURLResponse") fn response_class() -> objc.ObjcClass
+    @objc("response") fn response(n: Obj) -> Obj
+    @objc("statusCode") fn status(r: Obj) -> i64
+    @objc("canShowMIMEType") fn display(n: Obj) -> bool
+    @objc("isForMainFrame") fn main_reply(n: Obj) -> bool
+    @c_symbol("love_headless_action") fn action_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, Obj) -> ()>
+    @c_symbol("love_headless_response") fn response_callback() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, Obj) -> ()>
+}
+
+priv fn decide(done: Obj, allow: bool) needs { std.Unsafe, Answer } {
+    let invoke = std.ffi.Ptr.from_raw<u64>(done.raw + 16).read()
+    Answer.call(invoke, done, if allow { 1 } else { 0 })
+}
+
+@c_fn("love_headless_action")
+pub fn batch_action(this: Obj, cmd: objc.ObjcSel, web: Obj, action: Obj, done: Obj) {
+    provide { Kit, std.Unsafe } {
+        let url = url_of(Kit.action_request(action))
+        let main = if Kit.action_target(action) is .Some(f) { Kit.frame_main(f) } else { true }
+        let allow = if main { browser.address.is_web(url) && url != "about:blank" } else { may_open(url, false) }
+        if main && !allow { post(.Open { page: web.address(), url: string("blocked") }) }
+        provide { Answer } { decide(done, allow) }
+    }
+}
+
+@c_fn("love_headless_response")
+pub fn batch_response(this: Obj, cmd: objc.ObjcSel, web: Obj, reply: Obj, done: Obj) {
+    provide { Kit, HTTP, std.Unsafe } {
+        let allow = HTTP.display(reply)
+        if HTTP.main_reply(reply) {
+            let r = HTTP.response(reply)
+            let code = if Kit.is_kind(r, HTTP.response_class()) { HTTP.status(r) } else { 0 }
+            let message = if allow { "status=$code" } else { "blocked" }
+            post(.Open { page: web.address(), url: string(message) })
+        }
+        provide { Answer } { decide(done, allow) }
+    }
+}
+
+priv fn batch_delegate() -> Option<Obj> needs { HTTP, Kit, objc.Runtime } {
+    let .Some(d) = Kit.class_pair(Kit.object_class(), c"LoveHeadlessDelegate", 0) else { return .None }
+    method(d, "webView:didCommitNavigation:", Kit.at_committed(), "v@:@@")
+    method(d, "webView:didFinishNavigation:", Kit.at_navigated(), "v@:@@")
+    method(d, "webView:didFailNavigation:withError:", Kit.at_failed(), "v@:@@@")
+    method(d, "webView:didFailProvisionalNavigation:withError:", Kit.at_failed(), "v@:@@@")
+    method(d, "webViewWebContentProcessDidTerminate:", Kit.at_crashed(), "v@:@")
+    provide { HTTP } {
+        method(d, "webView:decidePolicyForNavigationAction:decisionHandler:", HTTP.action_callback(), "v@:@@@?")
+        method(d, "webView:decidePolicyForNavigationResponse:decisionHandler:", HTTP.response_callback(), "v@:@@@?")
+    }
+    Kit.class_register(d)
+    .Some(Kit.new(d))
+}

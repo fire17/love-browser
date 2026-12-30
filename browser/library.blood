@@ -1,0 +1,69 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+namespace browser.app
+
+// No literal '<' in the JSON elements. Display untrusted strings via textContent only.
+priv fn data(text: str) -> str { text.replace("<", "\\u003c") }
+
+pub fn library_html(s: browser.model.State, imported: str) -> str {
+    let out = r#"<!doctype html><meta charset=utf-8><title>Library</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';form-action 'none';base-uri 'none'">
+<meta name=referrer content=no-referrer>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:42px min(6vw,72px);font:14px -apple-system;color:#332530;background:#fffaf7;max-width:1080px}
+h1{font:48px Georgia;letter-spacing:-2px;margin:0 0 22px}header,footer{display:flex;align-items:center;gap:18px;justify-content:space-between;flex-wrap:wrap}
+input,button{font:inherit;color:inherit;background:transparent;border:1px solid #95768050;border-radius:10px;padding:10px 14px}input{width:100%;margin-bottom:18px;outline-color:#c04269}
+button{cursor:pointer;font-size:13px}button.on{color:white;background:#923655;border-color:#923655}nav{display:flex;gap:6px;flex-wrap:wrap}p,small{opacity:.68}small{display:block;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+a,article{display:block;color:inherit;font-weight:500;text-decoration:none;padding:13px 8px;border-bottom:1px solid #95768030;overflow-wrap:anywhere}a:hover{color:#bf416d;background:#d9769612}footer{margin:18px 0}
+@media(prefers-color-scheme:dark){body{background:#211c27;color:#f6edf1}button.on{background:#f5a7bd;color:#291423}}
+</style><header><h1>Library</h1><p>On this Mac</p></header>
+<input type=search autofocus placeholder="Search titles, addresses or folders" aria-label="Search library"><nav></nav>
+<footer><span id=count></span><div><button id=prev>Previous</button> <button id=next>Next</button></div></footer><main></main>
+<script type=application/json id=import>"#
+    out.push(data(imported))
+    out.push("</script><script type=application/json id=visits>")
+    out.push(data(std.json.encode(s.visits)))
+    out.push("</script><script type=application/json id=closed>")
+    out.push(data(std.json.encode(s.archive)))
+    out.push(r#"</script><script>
+const el=id=>document.getElementById(id), read=id=>JSON.parse(el(id).textContent), list=document.querySelector('main'),search=document.querySelector('input')
+const recent=(id,k)=>read(id).reverse().map(e=>[k,e.title,e.url,'Love',e.at])
+const all=[...recent('visits','Recent'),...recent('closed','Closed'),...read('import')]
+const cats=['All',...new Set(all.map(x=>x[0]))]
+let cat='All', offset=0
+for(const key of cats){const b=document.createElement('button');b.textContent=key;b.onclick=()=>{cat=key;offset=0;paint()};document.querySelector('nav').append(b)}
+function paint(){
+document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.textContent===cat))
+const q=search.value.trim().toLowerCase()
+const found=all.filter(([k,t,u,p])=>(cat==='All'||k===cat)&&(!q||(t+' '+p+' '+u).toLowerCase().includes(q)))
+el('count').textContent=found.length?(offset+1)+'–'+Math.min(offset+50,found.length)+' of '+found.length.toLocaleString():'No matches'
+el('prev').disabled=offset===0;el('next').disabled=offset+50>=found.length;list.replaceChildren()
+for(const [k,t,u,p,at] of found.slice(offset,offset+50)){
+let ok=false;try{const url=new URL(u);ok=['https:','http:'].includes(url.protocol)&&!url.username&&!url.password}catch{}
+const row=document.createElement(ok?'a':'article');row.textContent=t;if(ok){row.href=u;row.target='_blank';row.rel='noopener noreferrer'}
+const sub=document.createElement('small');sub.textContent=[k,p,at>1000000000?new Date(at*1000).toLocaleDateString():'',u].filter(Boolean).join('  ·  ');row.append(sub);list.append(row)
+}}
+el('prev').onclick=()=>{offset-=50;paint()};el('next').onclick=()=>{offset+=50;paint()}
+search.oninput=()=>{offset=0;paint()};paint()
+</script>"#)
+    out
+}
+
+pub fn App.show_library(mut a: App) needs { std.sys.Fs, std.sys.Clock, browser.mac.Kit, objc.Runtime } {
+    a.library = false
+    let content = if a.private_mode { "[]" } else { std.sys.Fs.read_text("${a.dir}/library.json") ?? "[]" }
+    let id = a.state.open("about:blank", .None, true, now())
+    a.state.edit(id, { mut tab: browser.model.Tab => tab.title = "Library" })
+    a.refresh()
+    if a.web(id) is .Some(w) {
+        html(w.view, library_html(a.state, content))
+        a.ui.focus(w.view)
+    }
+    a.touch()
+}
+
+test "page data cannot terminate the inert script element" {
+    let s = browser.model.State.new()
+    let body = library_html(s, "[[\"x\",\"</script><img src=x>\",\"\",\"\",0]]")
+    assert !body.contains("</script><img")
+    assert body.contains("\\u003c/script>")
+}

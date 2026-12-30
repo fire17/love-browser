@@ -1,0 +1,41 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// File and device actions are posted back into the normal Love event queue.
+// The payload cannot carry a URL, filename, path, selected files or contents.
+namespace browser.mac
+
+fn install_files(c: objc.ObjcClass) needs { Kit } { Kit.files_install(c) }
+fn wants_download(action: Obj) -> bool needs { Kit } { Kit.attributed(action) }
+pub fn show_downloads() needs { Kit } { Kit.files_reveal() }
+
+@c_fn("LoveTransferEvent")
+pub fn transfer(code: i64) {
+    provide { Kit } { if code > 0 && code <= 13 { post(.Transfer(code)) } }
+}
+
+pub fn transfer_event(code: i64) -> str {
+    match code {
+        1 => "upload.prompt"
+        2 => "upload.selected"
+        3 => "upload.cancel"
+        4 => "download.prompt"
+        5 => "download.start"
+        6 => "download.saved"
+        7 => "download.cancel"
+        8 => "download.failed"
+        9 => "media.prompt"
+        10 => "media.denied"
+        11 => "dialog.alert"
+        12 => "dialog.confirm"
+        13 => "dialog.prompt"
+        _ => "transfer.unknown"
+    }
+}
+
+test "transfer metadata covers both cancellation and explicit save" {
+    assert transfer_event(3) == "upload.cancel" && transfer_event(6) == "download.saved"
+    assert transfer_event(7) == "download.cancel" && transfer_event(8) == "download.failed"
+    assert transfer_event(10) == "media.denied" && transfer_event(13) == "dialog.prompt" && transfer_event(14) == "transfer.unknown"
+}

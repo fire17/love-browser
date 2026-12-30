@@ -1,0 +1,55 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+namespace browser.app
+
+// Ordinary action tags occupy small integers. The two frequent paths never
+// allocate a persistent table slot. Large user-provided identifiers fall back.
+const TAB_BASE: i64 = 1_000_000_000_000
+const CLOSE_BASE: i64 = 2_000_000_000_000
+
+fn linear_tag(mut table: Vec<Action>, act: Action) -> i64 {
+    let at = table.find_index { x => x == act }
+    if at is .Some(i) { return i.to_i64() }
+    table.push(act)
+    (table.len() - 1).to_i64()
+}
+
+fn register(mut table: Vec<Action>, act: Action) -> i64 {
+    if act is .Select(id) && id < TAB_BASE.to_u64() { return TAB_BASE + id.to_i64() }
+    if act is .Close(id) && id < TAB_BASE.to_u64() { return CLOSE_BASE + id.to_i64() }
+    linear_tag(mut table, act)
+}
+
+fn decode_tag(table: Vec<Action>, tag: i64) -> Option<Action> {
+    if tag < 0 || tag >= CLOSE_BASE + TAB_BASE { return .None }
+    if tag >= CLOSE_BASE { return .Some(.Close((tag - CLOSE_BASE).to_u64())) }
+    if tag >= TAB_BASE { return .Some(.Select((tag - TAB_BASE).to_u64())) }
+    table.get_cloned(tag.to_u64())
+}
+
+fn App.drop_on(mut a: App, source: i64, dest: i64) {
+    let .Some(.Select(id)) = a.action(source) else { return }
+    match a.action(dest) {
+        .Some(.Select(to)) | .Some(.Close(to)) => { let _ = a.state.reorder(id, to) }
+        .Some(.ToggleFolder(folder)) => { let _ = a.state.file_tab(id, folder) }
+        .Some(.GoSpace(space)) => { let _ = a.state.send_to_space(id, space) }
+        .Some(.StartTab) => { let _ = a.state.move_tab(id, .Normal, 0) }
+        .Some(.SpaceMenu) => { let _ = a.state.file_tab(id, 0) }
+        .Some(.FavoriteHere) => { let _ = a.state.move_tab(id, .Essential, browser.model.END) }
+        _ => {}
+    }
+}
+
+test "stable tags never grow for ordinary tab changes" {
+    let tags: Vec<Action> = []
+    for i in 1..1001 {
+        let s = register(mut tags, .Select(i))
+        let c = register(mut tags, .Close(i))
+        assert decode_tag(tags, s) == .Some(.Select(i))
+        assert decode_tag(tags, c) == .Some(.Close(i))
+    }
+    assert tags.is_empty()
+    let k = register(mut tags, .Select(std.u64.MAX))
+    assert decode_tag(tags, k) == .Some(.Select(std.u64.MAX))
+    assert decode_tag(tags, -1) is .None
+}
+

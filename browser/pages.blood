@@ -1,0 +1,65 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+namespace browser.app
+
+// No remote resources or page data. The omnibox and menu belong to AppKit.
+pub const HOME: str = r#"<!doctype html><html lang=en><meta charset=utf-8>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
+<title>New Tab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;overflow:hidden;color:#402837;background:radial-gradient(ellipse 60% 65% at 97% 10%,#fcd6c4,transparent),radial-gradient(ellipse 70% 75% at 2% 104%,#e4d4fb,transparent),#fff9f5;font:15px -apple-system,sans-serif}
+main{width:min(520px,84vw);padding-bottom:3vh}header{display:flex;align-items:center;gap:10px;font-weight:600;font-size:16px}svg{width:38px}
+h1{font:500 clamp(40px,6vw,74px)/1 Georgia;letter-spacing:-.06em;margin:30px 0 42px}i{color:#bd3d5a;font-weight:400}
+section{display:flex;align-items:center;justify-content:space-between;padding:15px 0;border-top:1px solid #90556a30;gap:8px}b{font-size:11px;letter-spacing:.08em;color:#945470}
+kbd{background:#ffffff70;box-shadow:0 1px 2px #24031517;border:1px solid #7d43532b;border-radius:7px;font:13px -apple-system;padding:4px 8px;white-space:nowrap}footer{font-size:12px;opacity:.7;margin-top:24px}
+@media(prefers-color-scheme:dark){body{color:#fff4ef;background:radial-gradient(ellipse at 96% 4%,#622c3a,transparent 57%),radial-gradient(ellipse at 2% 96%,#343052,transparent 65%),#221c27}i,b{color:#ff9fba}kbd{background:#ffffff12;border-color:#fff2}section{border-color:#fff2}}
+@media(max-height:480px){h1{margin:12px 0}section{padding:6px 0}footer{display:none}}
+</style>
+<main><header><svg viewBox="0 0 44 44" fill="none" stroke='#e45270' stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 38C16 33 3 24 3 14C3 4 16 1 22 11C28 1 41 4 41 14C41 24 28 33 22 38Z"/><path d="M2 21h12l4-6 6 13 5-7h13" stroke-width="2.8"/></svg>Love Browser</header>
+<h1>Where <i>next?</i></h1><section>Search or enter an address <kbd>⌘ L</kbd></section>
+<section>Search tabs and commands <kbd>⌘ K</kbd></section>
+<section>Search your library <kbd>⌘ Y</kbd></section>
+<section>Explore the live trace <kbd>⌘ ⇧ I</kbd></section>
+<footer><b>⌘ T</b> opens a new tab. Press <b>ESC</b> to go back.</footer></main></html>"#
+
+pub fn html(view: browser.mac.Obj, page: str) needs { browser.mac.Kit } {
+    browser.mac.with_string(page) { h => let _ = browser.mac.Kit.web_html(view, h, .None) }
+}
+
+pub fn App.submit(mut a: App, input: str) needs { browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock } {
+    let value = input.trim()
+    if value.starts_with(">") {
+        let action: Action = match std.text.ascii_lower_str(value[1..].trim()) {
+            "pin" => .Pin(0)
+            "favorite" => .Essential(0)
+            "split" => .SplitSide
+            "stack" => .SplitStacked
+            "unsplit" => .Unsplit
+            "space" => .NewSpace
+            "folder" => .NewFolder
+            "reopen" => .Reopen
+            "library" | "archive" | "history" => .Library
+            "trace" => .Trace
+            "sidebar" => .Compact
+            "new" => .NewTab
+            _ => return
+        }
+        a.run(action)
+        return
+    }
+    if value.starts_with("@") {
+        let key = std.text.ascii_lower_str(value[1..].trim())
+        if key.len() == 0 { return }
+        for id in a.state.ids() {
+            if a.state.tab(id) is .Some(t) && std.text.ascii_lower_str(t.label()).contains(key) {
+                a.run(.Select(id))
+                a.focus_page()
+                return
+            }
+        }
+        return
+    }
+    if browser.address.resolve(value, a.settings.search) is .Some(url) {
+        a.go(url)
+        a.focus_page()
+    }
+}

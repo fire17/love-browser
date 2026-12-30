@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.love.browser</string>
+<key>CFBundleName</key><string>Love Browser</string>
+<key>CFBundleDisplayName</key><string>Love Browser</string>
+<key>CFBundleExecutable</key><string>LoveBrowser</string>
+<key>CFBundleIconFile</key><string>Love.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
+<key>NSCameraUsageDescription</key><string>Use the camera on a site you approve.</string>
+<key>NSMicrophoneUsageDescription</key><string>Use the microphone on a site you approve.</string>
+</dict></plist>

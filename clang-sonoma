@@ -1,0 +1,9 @@
+#!/bin/zsh
+# The current Love compiler supplies a macOS 15 target triple to Clang even on Sonoma.
+# Lower both the object and the link targets, keeping the selected LLVM installation.
+set -eu
+args=()
+for arg in "$@"; do
+  args+=("${arg//apple-macosx15.0/apple-macosx14.0}")
+done
+exec "${LOVE_CLANG:-/opt/homebrew/opt/llvm@20/bin/clang}" "${args[@]}"

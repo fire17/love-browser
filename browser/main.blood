@@ -1,0 +1,134 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+/// Love Browser: vertical tabs, workspaces and split view on the system WebKit.
+namespace browser
+
+const VERSION: str = "0.3.1"
+
+const HELP: str = """
+Love Browser [OPTIONS] [ADDRESS...]
+
+  --headless [FLAGS] URL...    Render HTTP(S) in an in-memory WebKit batch
+        --jobs N                Concurrent views, 1 to 16 (default 4)
+        --timeout-ms N          Deadline per URL, 1 to 300000 (default 30000)
+        --hold-ms N             Keep the final views alive for profiling (0 to 60000)
+        --text                  Include page title and up to 65536 text code units
+                                JSON Lines by completion order with zero-based index
+  --private         Open a fresh private window, separate from saved tabs
+  --background      Nonactivating test window behind other windows, requires --profile DIR\n  --commands        Open the command palette on launch
+  --profile DIR     Keep session and settings in DIR. Cookies stay in memory.
+  --audit           Check the saved session without opening pages or writing anything
+  --verify-library  Load and search a local library in a hidden disposable view
+  --trace           Show the trace window at launch
+  --benchmark       Measure XO dispatch and tab scans on synthetic data
+  --smoke           Test the browser with hidden windows and local pages, then exit
+  --version         Print the version
+  --help            Print this help
+
+Settings are in settings.json inside the profile folder:
+~/Library/Application Support/Love Browser
+"""
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { _ => std.sys.Stdio.eprintln("cannot write to standard output") } }
+
+fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Love Browser: $text")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, browser.mac.Kit, browser.mac.HTTP, objc.Runtime, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let explicit = ""
+        let verify = false
+        let trace = false
+        let commands = false
+        let background = false
+        let private_mode = false
+        let audit = false
+        let smoke = false
+        let open: Vec<str> = []
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--headless" { return browser.mac.batch(args) }
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i].clone()
+            if arg == "--verify-library" { verify = true }
+            else if arg == "--background" { background = true }
+            else if arg == "--commands" { commands = true }
+            else if arg == "--private" { private_mode = true }
+            else if arg == "--trace" { trace = true }
+            else if arg == "--audit" { audit = true }
+            else if arg == "--benchmark" { return browser.app.benchmark() }
+            else if arg == "--smoke" { smoke = true }
+            else if arg == "--profile" && i + 1 < args.len() { i += 1; explicit = args[i].clone() }
+            else if arg == "--version" { say("Love Browser $VERSION"); return 0 }
+            else if arg == "--help" || arg == "-h" { say(HELP); return 0 }
+            else if arg.starts_with("-") { return complain("unknown option $arg") }
+            else if browser.address.resolve(arg, browser.address.DEFAULT_SEARCH) is .Some(url) { open.push(url.clone()) }
+            i += 1
+        }
+        if background && (explicit.len() == 0 || private_mode || trace) {
+            return complain("--background requires --profile DIR and no --private or --trace")
+        }
+        if private_mode {
+            if audit || verify || smoke || explicit.len() > 0 { return complain("--private requires a fresh profile and cannot run profile checks") }
+            let temp = std.test.TempDir.with_prefix("love-private") ?? return complain("cannot isolate this window")
+            defer std.test.TempDir.close_quiet(move temp)
+            return window(temp.path().clone(), browser.session.Settings {}, browser.model.State.new(), open, true, true, commands, trace, false)
+        }
+        if smoke { return browser.smoke.run() }
+
+        let home = std.sys.Env.var("HOME") ?? ""
+        if explicit.len() == 0 && home.len() == 0 { return complain("no home folder") }
+        let dir = if explicit.len() > 0 { explicit.clone() } else { "$home/Library/Application Support/Love Browser" }
+        if verify { return browser.smoke.verify_library(dir) }
+        if audit {
+            let raw = std.sys.Fs.read_text("$dir/session.json") ?? return complain("missing session")
+            let s = std.json.decode<browser.model.State>(raw) ?? return complain("invalid session")
+            let count = s.ids().len()
+            let spaces = s.spaces.len()
+            s.repair()
+            if count != s.ids().len() || spaces != s.spaces.len() || s.version != browser.model.VERSION { return complain("session would lose entries") }
+            let folders: u64 = 0
+            for x in s.spaces { folders += x.folders.len() }
+            say("spaces=$spaces tabs=$count folders=$folders")
+            return 0
+        }
+        try {
+            browser.session.prepare(dir)?
+            let .Some(lock) = std.sys.Fs.try_lock_path("$dir/session.json")? else { return complain("this profile is already open") }
+            defer std.sys.Fs.Lock.release(move lock)
+            let settings = browser.session.settings(dir)
+            let state = browser.session.load(dir, browser.app.now())?
+            window(dir.clone(), move settings, move state, open, explicit.len() > 0, false, commands, trace, background)
+        } catch { std.sys.IoError { path, .. } => complain("cannot use $path") }
+    }
+}
+
+fn window(move dir: str, move settings: browser.session.Settings, move state: browser.model.State, open: Vec<str>,
+    ephemeral: bool, private_mode: bool, commands: bool, trace: bool, background: bool) -> u8 needs {
+    browser.mac.Kit, objc.Runtime, objc.BlockRuntime, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env
+} {
+    for url in open { let _ = state.open(url, .None, true, browser.app.now()) }
+    if state.active() is .None { let _ = state.open("about:blank", .None, true, browser.app.now()) }
+    let .Some(ui) = browser.ui.Ui.new(ephemeral, background, state.window) else { return complain("cannot set up the interface") }
+    let mini = private_mode && (std.sys.Env.var("LOVE_MINI") ?? "") == "1"
+    if mini { state.compact = true }
+    let a = browser.app.App { bus: browser.app.command_bus(), dir, settings, state, ui, private_mode }
+    browser.app.start(mut a)
+    if background {
+        if !browser.mac.Kit.show_behind(a.ui.window) { return complain("cannot keep the test window in the background") }
+    } else { a.ui.show() }
+    if mini { a.run(.EditAddress) } else if commands { a.run(.Palette) }
+    let _ = a.record("session.open", a.state.active() ?? 0, 0, 0)
+    if trace { a.run(.Trace); a.monitor() }
+    if ephemeral {
+        say("window=${browser.mac.Kit.window_number(a.ui.window)}")
+        if a.meter is .Some(m) { say("trace=${browser.mac.Kit.window_number(m.window)}") }
+    }
+    while !a.done { a.turn(1.0e8) }
+    a.finish()
+    0
+}

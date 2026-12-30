@@ -1,0 +1,138 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+namespace browser.app
+
+// A deliberately value-free trail. No addresses, titles, profile keys or DOM values.
+// parent = 0 means no known initiating event in the current process.
+@derive(std.Json)
+pub struct Span {
+    pub seq: u64
+    pub parent: u64
+    pub us: u64
+    pub elapsed: u64
+    pub event: str
+    pub tab: u64
+    pub focus: u64
+    pub space: u64
+    pub live: u64
+    pub tabs: u64
+    pub revision: u64
+}
+
+@derive(Copy)
+pub struct Meter { pub window: browser.mac.Obj, pub view: browser.mac.Obj }
+
+pub fn App.record(mut a: App, label: str, id: u64, parent: u64, start_at: u64) -> u64 needs { std.sys.Clock } {
+    let tick = std.sys.Clock.now()
+    if a.origin == 0 { a.origin = tick }
+    a.sequence += 1
+    let tabs = a.state.essentials.len()
+    for s in a.state.spaces { tabs += s.tabs.len() }
+    let span = Span { seq: a.sequence, parent, us: (tick - a.origin) / 1000,
+        elapsed: if start_at > 0 && tick >= start_at { (tick - start_at) / 1000 } else { 0 },
+        event: label.clone(), tab: id, focus: a.state.active() ?? 0, space: a.state.current,
+        live: a.webs.len(), tabs, revision: a.bus.revision() }
+    if a.spans.len() < 512 { a.spans.push(move span) }
+    else { a.spans[(a.sequence - 1) % 512] = move span }
+    a.sequence
+}
+
+pub fn App.snapshot(a: App) -> str {
+    let graph = a.bus.inspect { path => !path.is_empty() }
+    "{\"events\":${std.json.encode(a.spans)},\"nodes\":${std.json.encode(graph)},\"pending\":${a.bus.pending()},\"dropped\":${a.sequence - a.spans.len()}}"
+}
+
+pub fn App.phase(mut a: App, w: Web, stage: u64) needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.now()
+    if stage == 1 {
+        let seq = a.record("navigation.start", w.id, w.trigger, 0)
+        for x in mut a.webs { if x.id == w.id { x.navigation = seq; x.started = stamp; x.trigger = 0 } }
+    } else {
+        let _ = a.record(if stage == 2 { "navigation.commit" } else { "navigation.finish" }, w.id, w.navigation, w.started)
+        if stage == 3 {
+            for x in mut a.webs { if x.id == w.id { x.navigation = 0; x.started = 0 } }
+        }
+    }
+}
+
+pub fn App.monitor(mut a: App) needs { browser.mac.Kit, objc.BlockRuntime, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if a.exporting && !a.private_mode { a.export_events() }
+    if a.tracing { a.open_meter() }
+    a.paint_meter()
+}
+
+priv fn App.export_events(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    if a.exporting {
+        a.exporting = false
+        let path = "${a.dir}/trace.json"
+        try {
+            browser.session.write_private(path, a.snapshot())?
+            let _ = a.record("trace.exported", 0, 0, 0)
+        } catch { _ => { let _ = a.record("trace.writeFailed", 0, 0, 0) } }
+    }
+}
+
+priv fn new_meter() -> Meter needs { browser.mac.Kit } {
+    let w = browser.mac.Kit.window_init(browser.mac.Kit.alloc(browser.mac.Kit.window_class()), move objc.CgRect.new(0.0, 0.0, 870.0, 588.0), 15, 2, false)
+    browser.mac.Kit.window_released(w, false)
+    browser.mac.Kit.window_min(w, move objc.CgSize.new(550.0, 370.0))
+    browser.mac.with_string("Love Trace") { t => browser.mac.Kit.set_title(w, t) }
+    let conf = browser.mac.Kit.new(browser.mac.Kit.configuration_class())
+    browser.mac.Kit.configuration_store(conf, browser.mac.Kit.store_memory(browser.mac.Kit.store_class()))
+    let v = browser.mac.Kit.web_init(browser.mac.Kit.alloc(browser.mac.Kit.web_class()), move objc.CgRect.new(0.0, 0.0, 870.0, 588.0), conf)
+    browser.mac.Kit.release(conf)
+    browser.mac.Kit.window_content(w, v)
+    browser.mac.Kit.window_center(w)
+    Meter { window: w, view: v }
+}
+
+priv fn App.open_meter(mut a: App) needs { browser.mac.Kit } {
+    let m = a.meter ?? new_meter()
+    a.tracing = false
+    a.meter = .Some(m)
+    let page = DASH.replace("INITIAL_DATA", a.snapshot())
+    html(m.view, page)
+    a.painted = a.sequence
+    if !a.ui.hidden { browser.mac.Kit.window_show(m.window, .None) }
+}
+
+priv fn App.paint_meter(mut a: App) needs { browser.mac.Kit, objc.BlockRuntime } {
+    if a.meter is .Some(m) && a.sequence != a.painted && browser.mac.Kit.window_visible(m.window) && !browser.mac.Kit.web_loading(m.view) {
+        let ignore = browser.mac.Kit.eval_block() { _, _ => {} }
+        browser.mac.with_string("receive(${a.snapshot()})") { script => browser.mac.Kit.web_eval(m.view, script, ignore) }
+        objc.block_release(move ignore)
+        a.painted = a.sequence
+    }
+}
+
+priv const DASH: str = r#"<!doctype html><meta charset=utf-8><title>Love Trace</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';form-action 'none';base-uri 'none'">
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{font:13px -apple-system;color:#f8eef5;background:#1b1823;margin:22px 26px;line-height:1.5}
+h1{font:30px Georgia;margin:0}header,section,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}
+button,input{font:inherit;color:inherit;border:1px solid #494455;background:#282333;border-radius:7px;padding:7px 12px}input[type=range]{accent-color:#ff91af;flex:1;min-width:130px}
+button{cursor:pointer}b{color:#97e3c2}small,summary,footer{color:#bfb7cf;font-size:12px}summary{cursor:pointer}section{margin:20px 0}strong{font-size:22px;padding-right:5px}
+section div{flex:1}main{overflow:auto;height:41vh;border-block:1px solid #494455;margin:12px 0 8px}table{width:100%;border-collapse:collapse;text-align:left;font:12px ui-monospace,Menlo}td,th{white-space:nowrap;border-bottom:1px solid #ffffff0c;padding:7px}th{position:sticky;top:0;background:#26222f}td:nth-child(3){color:#ffaaBD}tr:hover{background:#362938}tr{cursor:pointer}
+#bar{width:100%;height:40px;display:flex;gap:2px;align-items:end;margin:0 0 10px}i{background:#e688a9;flex:1;min-height:3px;border-radius:3px}pre{white-space:pre-wrap;font-size:12px}footer{margin-top:8px}
+</style><header><h1>Love Trace</h1><b id=mode>● Live</b><button id=pause>Pause</button></header>
+<section id=stats></section><div id=bar></div><nav><input id=filter type=search placeholder="Filter events" aria-label="Filter events"><input id=at type=range min=0 max=0 aria-label="Review a snapshot"><span id=pos></span></nav>
+<main><table><thead><tr><th>#</th><th>ms</th><th>Event</th><th>Tab</th><th>Parent</th><th>Duration</th><th>XO</th></tr></thead><tbody></tbody></table></main>
+<details><summary>XO connections and buffer</summary><pre id=graph></pre></details><footer>Latest 512 events on this Mac. Select a row to review state. A dash indicates no recorded cause or duration.</footer>
+<script>
+const $=id=>document.getElementById(id), body=document.querySelector('tbody');let snap,pending,live=true
+function receive(d){d.events.sort((a,b)=>a.seq-b.seq);pending=d;if(live){snap=d;$('at').max=Math.max(0,d.events.length-1);$('at').value=$('at').max;paint()}}
+function freeze(){live=false;$('pause').textContent='Resume';$('mode').textContent='Review'}
+$('pause').onclick=()=>{if(live)freeze();else{live=true;$('pause').textContent='Pause';$('mode').textContent='● Live';receive(pending)}}
+$('filter').oninput=paint;$('at').oninput=()=>{freeze();paint()}
+function paint(){
+const rows=snap.events.slice(0,Number($('at').value)+1), last=rows.at(-1); if(!last)return
+$('pos').textContent='#'+last.seq;$('stats').replaceChildren();$('bar').replaceChildren()
+for(const [k,v] of [['Tabs',last.tabs],[last.live===1?'Live view':'Live views',last.live],['Space ID',last.space],['Focus ID',last.focus],['XO revision',last.revision]]){const d=document.createElement('div'),n=document.createElement('strong');n.textContent=v;d.append(n,k);$('stats').append(d)}
+for(const x of rows.slice(-96)){const b=document.createElement('i');b.style.height=Math.min(40,3+Math.log2(x.elapsed+1)*2.1)+'px';b.title=x.event+' · '+x.elapsed+' µs';$('bar').append(b)}
+body.replaceChildren()
+for(const x of rows.reverse()){if(!x.event.toLowerCase().includes($('filter').value.toLowerCase()))continue
+const tr=document.createElement('tr');for(const v of [x.seq,(x.us/1000).toFixed(1),x.event,x.tab||'–',x.parent||'–',x.elapsed?x.elapsed+' µs':'–',x.revision]){const c=document.createElement('td');c.textContent=v;tr.append(c)}
+tr.onclick=()=>{freeze();$('at').value=snap.events.indexOf(x);paint()};body.append(tr)}
+$('graph').textContent=snap.nodes.map(n=>n.path+'   '+[...n.events,...n.watches].join('  ')+'   '+(n.inputs.length?'← '+n.inputs.join(', '):'')).join('\n')+'\nPending '+snap.pending+'  ·  Evicted '+snap.dropped
+}
+receive(INITIAL_DATA)
+</script>"#

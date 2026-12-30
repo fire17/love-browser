@@ -1,0 +1,51 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+namespace browser.app
+
+// The native field renders suggestions. Only this controller chooses actions,
+// valid addresses, tab ownership and the moment a new web process is needed.
+priv fn suggestion(title: str, value: str, kind: i64, tag: i64) needs { browser.mac.Kit } {
+    let name = browser.mac.string(plain(title, 180))
+    browser.mac.with_string(value) { detail => browser.mac.Kit.palette_row(name, detail, kind, tag) }
+    browser.mac.Kit.release(name)
+}
+
+fn App.palette(mut a: App, mode: i64) needs { browser.mac.Kit } {
+    let active = a.state.active() ?? 0
+    let url = if a.state.tab(active) is .Some(t) && t.url != "about:blank" { t.url.clone() } else { "" }
+    let send = a.tag(.CommitPalette)
+    browser.mac.with_string(url) { u => browser.mac.Kit.palette(a.ui.window, a.ui.delegate, mode, u, send) }
+    for id in a.state.ids() {
+        let tag = a.tag(.Select(id))
+        if a.state.tab(id) is .Some(t) && id != active {
+            suggestion(if t.url == "about:blank" { "Home" } else { t.label() }, t.url, 1, tag)
+        }
+    }
+    for i in 0..a.state.spaces.len() {
+        let tag = a.tag(.GoSpace(a.state.spaces[i].id))
+        suggestion(a.state.spaces[i].name, "Space", 2, tag)
+    }
+    let n = a.state.visits.len()
+    for i in 0..std.num.min(200, n) {
+        let v = a.state.visits[n - i - 1]
+        if browser.address.is_web(v.url) { suggestion(v.title, v.url, 3, send) }
+    }
+    browser.mac.Kit.palette_show()
+}
+
+fn App.commit_palette(mut a: App) needs { browser.mac.Kit, std.sys.Clock, objc.Runtime, objc.BlockRuntime } {
+    let value = browser.mac.text(browser.mac.Kit.palette_value())
+    let mode = browser.mac.Kit.palette_mode()
+    if value.starts_with("@") || value.starts_with(">") { a.submit(value); return }
+    if browser.address.resolve(value, a.settings.search) is .Some(url) {
+        if mode == 2 || mode == 3 {
+            let id = a.state.open(url, .None, true, now())
+            if mode == 3 { let _ = a.state.move_tab(id, .Essential, browser.model.END) }
+            let _ = a.record("palette.open", id, 0, 0)
+            a.touch()
+            a.focus_page()
+        } else if mode == 4 {
+            a.begin_peek(a.state.active() ?? 0, url)
+        } else { a.go(url); a.focus_page() }
+    }
+}
+
